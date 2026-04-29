@@ -19,6 +19,16 @@ go build -o easydb ./cmd/easydb/
 ```
 
 
+## Docker
+
+```bash
+docker build -t easydb .
+docker run -p 8000:8000 -v $(pwd)/data:/data easydb
+```
+
+- `-p 8000:8000` — exposes the server on your host
+- `-v $(pwd)/data:/data` — persists your databases to a local `data/` directory
+
 ## Configuration
 
 All configuration is via environment variables. CLI flags (`--host`, `--port`, `--data-dir`, `--db`) take precedence.
