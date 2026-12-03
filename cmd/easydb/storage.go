@@ -290,9 +290,12 @@ func (s *S3Storage) WriteTo(filename string, w io.Writer) error {
 	return err
 }
 
+// backupTimeFormat is the timestamp layout used in backup filenames.
+const backupTimeFormat = "2006-01-02T15-04-05"
+
 // backupFilename generates a timestamped backup filename.
 func backupFilename(dbName string) string {
-	ts := time.Now().UTC().Format("2006-01-02T15-04-05")
+	ts := time.Now().UTC().Format(backupTimeFormat)
 	return fmt.Sprintf("%s_%s.db", dbName, ts)
 }
 

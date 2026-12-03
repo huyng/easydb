@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -168,23 +169,157 @@ func (b *BackupManager) BackupAll() ([]map[string]any, error) {
 	}
 
 	// Also back up registry.json via the storage backend.
-	regSrc := b.dbm.registryPath()
-	if _, err := os.Stat(regSrc); err == nil {
-		regFilename := backupFilename("registry")
-		if size, err := b.st.Put(regFilename, regSrc); err == nil {
-			results = append(results, map[string]any{
-				"database":   "registry",
-				"filename":   regFilename,
-				"size_bytes": size,
-				"created_at": createdAtFromFilename(regFilename),
-			})
-		}
+	if size, err := b.StoreRegistrySnapshot(); err != nil {
+		slog.Warn("backup-all: registry snapshot failed", "err", err)
+	} else {
+		results = append(results, map[string]any{
+			"database":   "registry",
+			"filename":   registrySnapshotFilename,
+			"size_bytes": size,
+			"created_at": time.Now().UTC().Format(backupTimeFormat),
+		})
+	}
+
+	// Configuration lives only in environment variables, which a wiped machine
+	// takes with it. Store a redacted copy so the bucket describes how this
+	// server was set up.
+	if size, err := b.StoreConfigSnapshot(); err != nil {
+		slog.Warn("backup-all: config snapshot failed", "err", err)
+	} else {
+		results = append(results, map[string]any{
+			"database":   "config",
+			"filename":   configSnapshotFilename,
+			"size_bytes": size,
+			"created_at": time.Now().UTC().Format(backupTimeFormat),
+		})
 	}
 
 	if results == nil {
 		results = []map[string]any{}
 	}
 	return results, nil
+}
+
+// configSnapshotFilename is a fixed key, so each run replaces the previous
+// snapshot rather than accumulating. It deliberately does not match
+// backupFilenameRe, which keeps it out of List() and out of rotation.
+const configSnapshotFilename = "easydb-config.json"
+
+// registrySnapshotFilename is the fixed key for registry.json. A fixed key
+// rather than a timestamped one means the snapshot never accumulates, and the
+// name cannot collide with the backups of a user database called "registry".
+const registrySnapshotFilename = "easydb-registry.json"
+
+// configSnapshotSchema versions the snapshot layout so a future reader can
+// tell whether it understands the file.
+const configSnapshotSchema = 1
+
+// configSnapshot is a redacted, serialisable view of the server configuration.
+//
+// Secrets are excluded: API key values are never written (only how many exist)
+// and AWS credentials are not held by the server at all — they come from the
+// SDK's default credential chain.
+type configSnapshot struct {
+	Schema         int         `json:"schema"`
+	WrittenAt      string      `json:"written_at"`
+	Host           string      `json:"host"`
+	Port           string      `json:"port"`
+	DataDir        string      `json:"data_dir"`
+	AdminEnabled   bool        `json:"admin_enabled"`
+	CORSOrigins    []string    `json:"cors_origins"`
+	BackupMaxCount int         `json:"backup_max_count"`
+	BackupSchedule string      `json:"backup_schedule"`
+	BackupDir      string      `json:"backup_dir"`
+	InitialDB      string      `json:"initial_db"`
+	BackupStorage  string      `json:"backup_storage"`
+	S3Bucket       string      `json:"s3_bucket"`
+	S3Prefix       string      `json:"s3_prefix"`
+	S3Region       string      `json:"s3_region"`
+	S3Endpoint     string      `json:"s3_endpoint"`
+	Auth           authSummary `json:"auth"`
+}
+
+// authSummary records that authentication was enabled without recording the
+// secrets themselves.
+type authSummary struct {
+	APIKeysConfigured bool `json:"api_keys_configured"`
+	APIKeyCount       int  `json:"api_key_count"`
+}
+
+// newConfigSnapshot copies the operator-visible configuration into a
+// serialisable form written at now.
+func newConfigSnapshot(cfg *Config, now time.Time) configSnapshot {
+	storage := "local"
+	if cfg.BackupS3Bucket != "" {
+		storage = "s3"
+	}
+	return configSnapshot{
+		Schema:         configSnapshotSchema,
+		WrittenAt:      now.Format(time.RFC3339),
+		Host:           cfg.Host,
+		Port:           cfg.Port,
+		DataDir:        cfg.DataDir,
+		AdminEnabled:   cfg.AdminEnabled,
+		CORSOrigins:    append([]string(nil), cfg.CORSOrigins...),
+		BackupMaxCount: cfg.BackupMax,
+		BackupSchedule: cfg.BackupSchedule,
+		BackupDir:      cfg.BackupDir,
+		InitialDB:      cfg.InitialDB,
+		BackupStorage:  storage,
+		S3Bucket:       cfg.BackupS3Bucket,
+		S3Prefix:       cfg.BackupS3Prefix,
+		S3Region:       cfg.BackupS3Region,
+		S3Endpoint:     cfg.BackupS3Endpoint,
+		Auth: authSummary{
+			APIKeysConfigured: len(cfg.APIKeys) > 0,
+			APIKeyCount:       len(cfg.APIKeys),
+		},
+	}
+}
+
+// StoreRegistrySnapshot copies registry.json to the backup backend under a
+// fixed key, replacing any previous copy. Returns the bytes stored.
+func (b *BackupManager) StoreRegistrySnapshot() (int64, error) {
+	src := b.dbm.registryPath()
+	if _, err := os.Stat(src); err != nil {
+		return 0, fmt.Errorf("read registry: %w", err)
+	}
+	size, err := b.st.Put(registrySnapshotFilename, src)
+	if err != nil {
+		return 0, fmt.Errorf("store registry snapshot: %w", err)
+	}
+	return size, nil
+}
+
+// StoreConfigSnapshot writes a redacted copy of the configuration to the backup
+// backend, replacing any previous copy. Returns the bytes stored.
+func (b *BackupManager) StoreConfigSnapshot() (int64, error) {
+	data, err := json.MarshalIndent(newConfigSnapshot(b.cfg, time.Now().UTC()), "", "  ")
+	if err != nil {
+		return 0, fmt.Errorf("marshal config snapshot: %w", err)
+	}
+
+	// Put takes a source path, so round-trip through a temp file.
+	tmp, err := os.CreateTemp("", "easydb-config-*.json")
+	if err != nil {
+		return 0, fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return 0, fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return 0, fmt.Errorf("close temp file: %w", err)
+	}
+
+	size, err := b.st.Put(configSnapshotFilename, tmpPath)
+	if err != nil {
+		return 0, fmt.Errorf("store config snapshot: %w", err)
+	}
+	return size, nil
 }
 
 // rotateBackups deletes oldest backups when count exceeds BackupMax.

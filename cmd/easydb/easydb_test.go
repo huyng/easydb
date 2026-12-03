@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -275,6 +277,201 @@ func TestTransactionRollback(t *testing.T) {
 	srv.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/databases/testdb/tables/items/rows/200", nil))
 	if rec2.Code != http.StatusNotFound {
 		t.Errorf("row 200 exists after rollback — transaction was not atomic")
+	}
+}
+
+// TestBackupAllWritesConfigSnapshot verifies backup-all stores a redacted
+// config manifest alongside the database backups.
+func TestBackupAllWritesConfigSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	dbm, err := newDBManager(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dbm.register("mydb", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := dbm.openDB("mydb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &Config{
+		Host:           "127.0.0.1",
+		Port:           "8000",
+		DataDir:        dir,
+		BackupDir:      filepath.Join(dir, "backups"),
+		BackupMax:      5,
+		BackupSchedule: "6h",
+		CORSOrigins:    []string{"https://example.com"},
+		APIKeys:        []string{"secret-a", "secret-b"},
+	}
+	bkm, err := newBackupManager(cfg, dbm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := bkm.BackupAll(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(cfg.BackupDir, configSnapshotFilename))
+	if err != nil {
+		t.Fatalf("read config snapshot: %v", err)
+	}
+	for _, secret := range cfg.APIKeys {
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Fatalf("config snapshot leaked API key %q", secret)
+		}
+	}
+
+	var snap configSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		t.Fatalf("parse config snapshot: %v", err)
+	}
+	if snap.Schema != configSnapshotSchema {
+		t.Errorf("schema = %d, want %d", snap.Schema, configSnapshotSchema)
+	}
+	if !snap.Auth.APIKeysConfigured || snap.Auth.APIKeyCount != 2 {
+		t.Errorf("auth = %+v, want 2 keys configured", snap.Auth)
+	}
+	if snap.Port != "8000" || snap.BackupSchedule != "6h" || snap.BackupStorage != "local" {
+		t.Errorf("unexpected snapshot: %+v", snap)
+	}
+
+	// The snapshot must not surface as a restore candidate.
+	metas, err := bkm.st.List("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawDB bool
+	for _, m := range metas {
+		if m.Filename == configSnapshotFilename {
+			t.Error("config snapshot listed as a backup")
+		}
+		if dbNameFromFilename(m.Filename) == "mydb" {
+			sawDB = true
+		}
+	}
+	if !sawDB {
+		t.Error("expected a database backup in the listing")
+	}
+
+	// The registry snapshot uses a fixed key and must not look like a backup.
+	regRaw, err := os.ReadFile(filepath.Join(cfg.BackupDir, registrySnapshotFilename))
+	if err != nil {
+		t.Fatalf("read registry snapshot: %v", err)
+	}
+	var reg map[string]string
+	if err := json.Unmarshal(regRaw, &reg); err != nil {
+		t.Fatalf("registry snapshot is not JSON: %v", err)
+	}
+	if reg["mydb"] == "" {
+		t.Errorf("registry snapshot missing mydb: %v", reg)
+	}
+	for _, m := range metas {
+		if dbNameFromFilename(m.Filename) == "registry" {
+			t.Errorf("registry snapshot listed as backup: %s", m.Filename)
+		}
+	}
+}
+
+// TestBackupAllRegistryNamedDatabase verifies a user database called
+// "registry" keeps its backups separate from the registry.json snapshot.
+func TestBackupAllRegistryNamedDatabase(t *testing.T) {
+	dir := t.TempDir()
+	dbm, err := newDBManager(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dbm.register("registry", ""); err != nil {
+		t.Fatal(err)
+	}
+	db, err := dbm.openDB("registry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &Config{
+		DataDir:   dir,
+		BackupDir: filepath.Join(dir, "backups"),
+		BackupMax: 5,
+	}
+	bkm, err := newBackupManager(cfg, dbm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bkm.BackupAll(); err != nil {
+		t.Fatal(err)
+	}
+
+	metas, err := bkm.ListBackups("registry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(metas) != 1 {
+		t.Fatalf("got %d backups for db named registry, want 1: %v", len(metas), metas)
+	}
+
+	// The listed backup must be the SQLite file, not the registry.json copy.
+	raw, err := os.ReadFile(filepath.Join(cfg.BackupDir, metas[0].Filename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(raw, []byte("SQLite format 3\x00")) {
+		t.Errorf("backup %s is not a SQLite file: %.20q", metas[0].Filename, raw)
+	}
+}
+
+// TestBackupAllSnapshotsDoNotAccumulate verifies repeated runs replace the
+// registry and config snapshots instead of adding new timestamped copies.
+func TestBackupAllSnapshotsDoNotAccumulate(t *testing.T) {
+	dir := t.TempDir()
+	dbm, err := newDBManager(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dbm.register("mydb", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &Config{
+		DataDir:   dir,
+		BackupDir: filepath.Join(dir, "backups"),
+		BackupMax: 5,
+	}
+	bkm, err := newBackupManager(cfg, dbm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := bkm.BackupAll(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	entries, err := os.ReadDir(cfg.BackupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, e := range entries {
+		counts[e.Name()]++
+	}
+	if counts[registrySnapshotFilename] != 1 || counts[configSnapshotFilename] != 1 {
+		t.Errorf("snapshots accumulated: %v", counts)
+	}
+	for name := range counts {
+		if strings.HasPrefix(name, "registry_") {
+			t.Errorf("unexpected timestamped registry snapshot: %s", name)
+		}
 	}
 }
 
